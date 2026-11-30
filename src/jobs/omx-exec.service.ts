@@ -4,6 +4,8 @@ import { BRIDGE_CONFIG, DEFAULT_OMX_ENV_ALLOWLIST, type BridgeConfig } from '../
 import { CwdBoundaryError, resolveAllowedExecutionCwd } from './cwd-boundary';
 import type { JobExecutionMetadata, OmxExecutionResult, TerminalJobStatus } from './job.types';
 import { buildOmxExecArgs } from './omx-exec-args';
+import { ApprovedExecutionInputError, prepareApprovedExecutionInput, type ApprovedExecutionInput } from './approved-execution-input';
+import type { ApprovedInputV1 } from './approved-input-contract';
 
 export type SpawnFunction = (
   command: string,
@@ -16,6 +18,8 @@ export const OMX_SPAWN = Symbol('OMX_SPAWN');
 export interface ExecuteOmxOptions {
   signal?: AbortSignal;
   cwd?: string;
+  approvedInput?: ApprovedInputV1;
+  metadata?: Record<string, unknown>;
 }
 
 interface OutputCapture {
@@ -43,8 +47,29 @@ export class OmxExecService {
     if (options.signal?.aborted) {
       return this.cancelledBeforeSpawn(startedAt);
     }
-    const executionCwd = cwdResolution;
+    let pinned: ApprovedExecutionInput | undefined;
+    try {
+      if (options.approvedInput) {
+        pinned = await prepareApprovedExecutionInput({
+          cwd: cwdResolution ?? '', prompt, approvedInput: options.approvedInput, metadata: options.metadata,
+          allowedCwdPrefixes: this.config.allowedCwdPrefixes,
+        });
+      }
+      if (options.signal?.aborted) return this.cancelledBeforeSpawn(startedAt);
+      return await this.runChild(pinned?.prompt ?? prompt, pinned?.cwd ?? cwdResolution,
+        { ...this.buildChildEnv(), ...pinned?.environment }, options.signal, startedAt);
+    } catch (error) {
+      if (!(error instanceof ApprovedExecutionInputError)) throw error;
+      return this.approvedInputFailure(startedAt, error);
+    } finally {
+      await pinned?.release();
+    }
+  }
 
+  private runChild(
+    executionPrompt: string, executionCwd: string | undefined, env: NodeJS.ProcessEnv,
+    signal: AbortSignal | undefined, startedAt: number,
+  ): Promise<OmxExecutionResult> {
     return new Promise<OmxExecutionResult>((resolve) => {
       let stdoutCapture = this.emptyOutputCapture();
       let stderrCapture = this.emptyOutputCapture();
@@ -64,7 +89,7 @@ export class OmxExecService {
         buildOmxExecArgs(this.config),
         {
           stdio: 'pipe',
-          env: this.buildChildEnv(),
+          env,
           ...(process.platform !== 'win32' ? { detached: true } : {}),
           ...(executionCwd ? { cwd: executionCwd } : {}),
         },
@@ -78,7 +103,7 @@ export class OmxExecService {
           stderrCapture = this.appendCapturedOutput(stderrCapture, error.message);
         }
       });
-      child.stdin.end(prompt);
+      child.stdin.end(executionPrompt);
 
       const appendOutput = (chunk: string, target: 'stdout' | 'stderr'): void => {
         if (target === 'stdout') {
@@ -99,7 +124,7 @@ export class OmxExecService {
         clearTimeout(timeoutHandle);
         clearTimeout(sigkillHandle);
         clearInterval(groupExitPollHandle);
-        options.signal?.removeEventListener('abort', handleAbort);
+        signal?.removeEventListener('abort', handleAbort);
 
         resolve({
           status,
@@ -260,11 +285,11 @@ export class OmxExecService {
         terminate();
       };
 
-      if (options.signal) {
-        if (options.signal.aborted) {
+      if (signal) {
+        if (signal.aborted) {
           handleAbort();
         } else {
-          options.signal.addEventListener('abort', handleAbort, { once: true });
+          signal.addEventListener('abort', handleAbort, { once: true });
         }
       }
     });
@@ -326,6 +351,25 @@ export class OmxExecService {
         timedOut: false,
         outputTruncated: false,
         errorType: 'cancelled',
+      },
+    };
+  }
+
+  private approvedInputFailure(
+    startedAt: number,
+    error: { code: string; message: string },
+  ): OmxExecutionResult {
+    return {
+      status: 'failed',
+      stdout: '',
+      stderr: `Approved execution input rejected: ${error.code}`,
+      exitCode: null,
+      execution: {
+        command: this.config.omxCommand,
+        timeoutMs: this.config.jobTimeoutMs,
+        maxOutputChars: this.config.maxOutputChars,
+        durationMs: Date.now() - startedAt,
+        errorType: 'execution_error',
       },
     };
   }

@@ -123,6 +123,20 @@ Idempotent submissions:
   `source`, `sourceName`, and stable `metadata`). Reusing the same `source +
   requestId` with a different payload is rejected with `409 Conflict`.
 
+For read-only reconciliation, send an authenticated `GET /jobs` with
+`x-omx-reconcile-request-id`. Omit the status filter. The optional
+`x-omx-reconcile-source` header selects the same source namespace as submission
+(an omitted source is distinct from `dispatch`, and `synapse` maps to `channel`).
+The response contains only the lookup result, for example
+`{"version":1,"source":null,"requestId":"tg-22","state":"absent"}`.
+
+- `present` means a valid retained job matches the exact request identity. It grants no job-control authority.
+- `absent` means the scan could account for the current retained job store and known active jobs without finding a match. It cannot establish whether a terminal job was removed by retention, or whether a new request will be accepted later.
+- `unknown` means the bridge could not rule out a match, including when job files are unreadable, invalid, or quarantined, or a known execution has no readable job record.
+
+Clients using older bridges may receive an ordinary array. A missing entry in
+that response cannot establish absence.
+
 Request bodies are bounded by `BRIDGE_REQUEST_BODY_LIMIT` (default: `1mb`).
 `metadata` is intended for small routing/context fields and must serialize to
 8192 bytes or less.
@@ -183,6 +197,28 @@ TELEGRAM_NOTIFY_CHAT_ID=optional-fallback-chat-id
 ```
 
 `BRIDGE_CALLBACK_SECRET` must match the MCP server env in the default strict mode.
+
+### Hearth approved execution inputs
+
+Hearth can submit a top-level `approvedInput` with version `1` on `POST /jobs`.
+It contains checkout identities (`root`, `gitMarker`, `gitDirectory`, each
+encoded as `dev:ino:birthtimeNs`) and SHA-256 digests for `documents.prd` and
+`documents.testSpec`. The prompt identifies the two absolute metadata paths
+with one `PRD: ...` and one `Test spec: ...` line. The queue persists this
+contract, including across restarts. Reusing a request ID with different
+approved inputs returns HTTP 409.
+
+Protected exec and tmux jobs require Linux procfs and a shared filesystem with
+the submitting Hearth instance. At launch the bridge compares open directory
+identities, reads and verifies both documents, and gives the runner a pinned
+working directory and references to private copies of the verified bytes.
+A failure to bind the inputs stops that job before OMX starts. Requests that
+omit the optional contract retain the existing execution path.
+
+Run `npm run test:approved-input-queue` on Linux with Git and tmux installed to
+exercise document and checkout replacement in an isolated bridge queue, with
+and without a bridge restart. This test uses a substitute OMX executable and a
+private tmux socket.
 
 ### Execution boundaries
 

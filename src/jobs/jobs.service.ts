@@ -1,13 +1,22 @@
-import { ConflictException, HttpException, HttpStatus, Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { createHash, randomUUID } from 'node:crypto';
+import { BadRequestException, ConflictException, HttpException, HttpStatus, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { BRIDGE_CONFIG, type BridgeConfig } from '../config/bridge-config';
 import { CwdBoundaryError, resolveAllowedExecutionCwd } from './cwd-boundary';
 import type { CreateJobDto } from './dto/create-job.dto';
+import { approvedInputDigest, approvedInputDocumentRefsAreBound, isApprovedInputV1 } from './approved-input-contract';
 import type { JobCallbackDto } from './dto/job-callback.dto';
+import { hasConsistentRequestFingerprint, requestFingerprint } from './request-fingerprint';
 import { JobQueueRepository } from './job-queue.repository';
 import { JobRunnerService } from './job-runner.service';
 import { JobNotifyService } from './job-notify.service';
-import type { BridgeJob, JobExecutionMetadata, JobSessionSummary, JobStatus } from './job.types';
+import type { BridgeJob, JobExecutionMetadata, JobSessionSummary, JobSource, JobStatus } from './job.types';
+
+export interface RequestLookup {
+  version: 1;
+  requestId: string;
+  source: JobSource | null;
+  state: 'present' | 'absent' | 'unknown';
+}
 
 export interface JobStats {
   queuedCount: number;
@@ -38,12 +47,16 @@ export class JobsService {
         ...sourceNormalizedInput,
         cwd: await this.assertAllowedCwd(sourceNormalizedInput.cwd),
       };
-      const requestFingerprint = this.buildRequestFingerprint(normalizedInput);
+      this.assertApprovedInput(normalizedInput);
+      const fingerprint = normalizedInput.requestId ? requestFingerprint(normalizedInput) : undefined;
       const jobs = await this.repository.listAll();
       if (normalizedInput.requestId) {
-        const existingJob = jobs.find((job) =>
-          job.requestId === normalizedInput.requestId && job.source === normalizedInput.source
-        );
+        const sameRequestId = jobs.filter((job) => job.requestId === normalizedInput.requestId);
+        // A conflicting fingerprint makes the stored source unreliable.
+        if (sameRequestId.some((job) => !hasConsistentRequestFingerprint(job))) {
+          throw new ConflictException('Stored job fingerprint conflicts with its request payload');
+        }
+        const existingJob = sameRequestId.find((job) => job.source === normalizedInput.source);
         if (existingJob) {
           this.assertRequestFingerprintMatches(existingJob, normalizedInput);
           return existingJob;
@@ -65,11 +78,15 @@ export class JobsService {
         cwd: normalizedInput.cwd,
         queueOrder: this.nextQueueOrder(),
         requestId: normalizedInput.requestId,
-        requestFingerprint,
+        requestFingerprint: fingerprint,
         originRoutingKey: normalizedInput.originRoutingKey,
         source: normalizedInput.source,
         sourceName: normalizedInput.sourceName,
         metadata: normalizedInput.metadata,
+        approvedInput: normalizedInput.approvedInput,
+        ...(normalizedInput.approvedInput ? {
+          approvedInputDigest: approvedInputDigest(normalizedInput.approvedInput),
+        } : {}),
         notifyUrl: normalizedInput.notifyUrl,
         status: 'queued',
         createdAt: new Date().toISOString(),
@@ -95,6 +112,13 @@ export class JobsService {
     }
 
     return this.repository.listAll();
+  }
+
+  async lookupRequest(requestId: string, source?: JobSource): Promise<RequestLookup> {
+    return this.withCreateLock(async () => {
+      const state = await this.repository.lookupRequest(requestId, source, () => this.jobRunnerService.activeJobIds());
+      return { version: 1, requestId, source: source ?? null, state };
+    });
   }
 
   async getStats(): Promise<JobStats> {
@@ -260,30 +284,6 @@ export class JobsService {
     };
   }
 
-  private buildRequestFingerprint(input: CreateJobDto): string | undefined {
-    if (!input.requestId) {
-      return undefined;
-    }
-
-    return this.buildRequestFingerprintFromPayload(input, true);
-  }
-
-  private buildRequestFingerprintFromPayload(
-    input: Pick<CreateJobDto, 'prompt' | 'executionMode' | 'cwd' | 'notifyUrl' | 'originRoutingKey' | 'source' | 'sourceName' | 'metadata'>,
-    includeExecutionMode: boolean,
-  ): string {
-    return this.hashStableJson({
-      prompt: input.prompt,
-      ...(includeExecutionMode ? { executionMode: input.executionMode ?? 'exec' } : {}),
-      cwd: input.cwd,
-      notifyUrl: input.notifyUrl,
-      originRoutingKey: input.originRoutingKey,
-      source: input.source,
-      sourceName: input.sourceName,
-      metadata: input.metadata,
-    });
-  }
-
   private assertRequestFingerprintMatches(
     existingJob: BridgeJob,
     incomingInput: CreateJobDto,
@@ -292,18 +292,8 @@ export class JobsService {
       return;
     }
 
-    const existingPayload = {
-      prompt: existingJob.prompt,
-      executionMode: existingJob.executionMode,
-      cwd: existingJob.cwd,
-      notifyUrl: existingJob.notifyUrl,
-      originRoutingKey: existingJob.originRoutingKey,
-      source: existingJob.source,
-      sourceName: existingJob.sourceName,
-      metadata: existingJob.metadata,
-    };
-    const incomingCurrentFingerprint = this.buildRequestFingerprintFromPayload(incomingInput, true);
-    const existingCurrentFingerprint = this.buildRequestFingerprintFromPayload(existingPayload, true);
+    const incomingCurrentFingerprint = requestFingerprint(incomingInput);
+    const existingCurrentFingerprint = requestFingerprint(existingJob);
     if (
       existingJob.requestFingerprint === incomingCurrentFingerprint ||
       existingCurrentFingerprint === incomingCurrentFingerprint
@@ -311,8 +301,8 @@ export class JobsService {
       return;
     }
 
-    const incomingLegacyFingerprint = this.buildRequestFingerprintFromPayload(incomingInput, false);
-    const existingLegacyFingerprint = this.buildRequestFingerprintFromPayload(existingPayload, false);
+    const incomingLegacyFingerprint = requestFingerprint(incomingInput, 'pre-mode');
+    const existingLegacyFingerprint = requestFingerprint(existingJob, 'pre-mode');
     const existingMode = existingJob.executionMode ?? 'exec';
     const incomingMode = incomingInput.executionMode ?? 'exec';
     const storedFingerprintAllowsLegacyMatch =
@@ -332,25 +322,12 @@ export class JobsService {
     );
   }
 
-  private hashStableJson(value: unknown): string {
-    return createHash('sha256')
-      .update(this.stableStringify(value))
-      .digest('hex');
-  }
-
-  private stableStringify(value: unknown): string {
-    if (Array.isArray(value)) {
-      return `[${value.map((item) => this.stableStringify(item)).join(',')}]`;
+  private assertApprovedInput(input: CreateJobDto): void {
+    if (input.approvedInput === undefined) return;
+    if (!input.cwd || !isApprovedInputV1(input.approvedInput) ||
+        !approvedInputDocumentRefsAreBound(input.prompt, input.metadata)) {
+      throw new BadRequestException('approvedInput does not bind the submitted prompt and metadata document paths');
     }
-    if (value && typeof value === 'object') {
-      const record = value as Record<string, unknown>;
-      const entries = Object.keys(record)
-        .filter((key) => record[key] !== undefined)
-        .sort()
-        .map((key) => `${JSON.stringify(key)}:${this.stableStringify(record[key])}`);
-      return `{${entries.join(',')}}`;
-    }
-    return JSON.stringify(value) ?? 'null';
   }
 
   private nextQueueOrder(): string {

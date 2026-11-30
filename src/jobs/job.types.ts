@@ -1,3 +1,5 @@
+import type { ApprovedInputV1 } from './approved-input-contract';
+
 export const JOB_STATUSES = ['queued', 'running', 'succeeded', 'failed', 'cancelled'] as const;
 export const JOB_EXECUTION_MODES = ['exec', 'tmux'] as const;
 export const TMUX_SESSION_STATUSES = ['starting', 'running', 'exited', 'cancelled', 'failed'] as const;
@@ -88,6 +90,8 @@ export interface BridgeJob {
   source?: JobSource;
   sourceName?: string;
   metadata?: Record<string, unknown>;
+  approvedInput?: ApprovedInputV1;
+  approvedInputDigest?: string;
   notifyUrl?: string;
   status: JobStatus;
   createdAt: string;

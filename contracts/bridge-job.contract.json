@@ -6,7 +6,7 @@
   "jobSources": ["dispatch", "channel", "openclaw"],
   "bridgeJob": {
     "id": "00000000-0000-4000-a000-000000000123",
-    "prompt": "contract fixture prompt",
+    "prompt": "contract fixture prompt\nPRD: /workspace/project/.hearth/approved/prd.md\nTest spec: /workspace/project/.hearth/approved/test-spec.md",
     "executionMode": "tmux",
     "cwd": "/workspace/project",
     "queueOrder": "0000000000001-000123",
@@ -17,7 +17,22 @@
     "sourceName": "openclaw-telegram",
     "metadata": {
       "chatId": 123,
-      "topic": "contract"
+      "topic": "contract",
+      "prdPath": "/workspace/project/.hearth/approved/prd.md",
+      "testSpecPath": "/workspace/project/.hearth/approved/test-spec.md"
+    },
+    "approvedInputDigest": "710630bb90833345d8d277a02d11fcf52dc3dd7f3b72bd424b7728288e06b1c7",
+    "approvedInput": {
+      "version": 1,
+      "checkout": {
+        "root": "11:12:13",
+        "gitMarker": "14:15:16",
+        "gitDirectory": "17:18:19"
+      },
+      "documents": {
+        "prd": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "testSpec": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
     },
     "notifyUrl": "http://127.0.0.1:3994/notify",
     "status": "failed",
