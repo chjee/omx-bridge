@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { BridgeConfig } from '../../src/config/bridge-config';
@@ -24,7 +25,12 @@ function createJob(overrides: Partial<BridgeJob> = {}): BridgeJob {
     stdout: overrides.stdout ?? '',
     stderr: overrides.stderr ?? '',
     requestId: overrides.requestId,
+    originRoutingKey: overrides.originRoutingKey,
+    source: overrides.source,
+    sourceName: overrides.sourceName,
     metadata: overrides.metadata,
+    approvedInput: overrides.approvedInput,
+    approvedInputDigest: overrides.approvedInputDigest,
     session: overrides.session,
     execution: overrides.execution ?? {
       command: 'omx',
@@ -357,6 +363,122 @@ describe('JobQueueRepository', () => {
     await expect(repository.countActive()).resolves.toBe(2);
   });
 
+  it('returns absent only after a complete durable request scan', async () => {
+    await fs.mkdir(config.tmuxSessionsDirectory, { recursive: true });
+    await repository.save(createJob({
+      requestId: 'request-a',
+      source: 'dispatch',
+      id: TEST_ID_1,
+    }));
+
+    await expect(repository.lookupRequest('request-b', 'dispatch', () => new Set())).resolves.toBe('absent');
+    await expect(repository.lookupRequest('request-a', 'dispatch', () => new Set())).resolves.toBe('present');
+    await expect(repository.lookupRequest('request-a', 'channel', () => new Set())).resolves.toBe('absent');
+  });
+
+  it('uses the persisted source normalization used by duplicate detection', async () => {
+    await fs.mkdir(config.tmuxSessionsDirectory, { recursive: true });
+    const legacy = {
+      ...createJob({ id: TEST_ID_1, requestId: 'legacy-request' }),
+      source: 'synapse',
+    };
+    await fs.writeFile(path.join(jobsDirectory, `${TEST_ID_1}.json`), JSON.stringify(legacy));
+
+    await expect(repository.lookupRequest('legacy-request', 'channel', () => new Set())).resolves.toBe('present');
+    await expect(repository.lookupRequest('legacy-request', 'dispatch', () => new Set())).resolves.toBe('absent');
+  });
+
+  // These independent fixtures spell out the original sorted wire projection.
+  // Some synapse jobs were later re-saved as channel without rehashing.
+  it.each([
+    ['current dispatch', 'dispatch', undefined, '{"executionMode":"exec","prompt":"hello","source":"dispatch"}', 'dispatch'],
+    ['pre-mode dispatch', 'dispatch', undefined, '{"prompt":"hello","source":"dispatch"}', 'dispatch'],
+    ['raw synapse', 'synapse', undefined, '{"executionMode":"exec","prompt":"hello","source":"synapse"}', 'channel'],
+    ['raw pre-mode synapse', 'synapse', undefined, '{"prompt":"hello","source":"synapse"}', 'channel'],
+    ['re-saved synapse', 'channel', 'claude-synapse', '{"executionMode":"exec","prompt":"hello","source":"synapse"}', 'channel'],
+    ['re-saved pre-mode synapse', 'channel', 'claude-synapse', '{"prompt":"hello","source":"synapse"}', 'channel'],
+    ['named synapse', 'channel', 'broker-1', '{"prompt":"hello","source":"synapse","sourceName":"broker-1"}', 'channel'],
+  ] as const)('verifies %s without rewriting its stored form', async (_name, source, sourceName, projection, canonical) => {
+    await fs.mkdir(config.tmuxSessionsDirectory, { recursive: true });
+    const file = path.join(jobsDirectory, TEST_ID_1 + '.json');
+    const raw = JSON.stringify({
+      ...createJob({ requestId: 'scoped' }), source, sourceName,
+      requestFingerprint: createHash('sha256').update(projection).digest('hex'),
+    });
+    await fs.writeFile(file, raw);
+    const before = await fs.stat(file, { bigint: true });
+    await expect(repository.lookupRequest('scoped', canonical, () => new Set())).resolves.toBe('present');
+    await expect(repository.lookupRequest('scoped', undefined, () => new Set())).resolves.toBe('absent');
+    expect(await fs.readFile(file, 'utf8')).toBe(raw);
+    expect((await fs.stat(file, { bigint: true })).mtimeNs).toBe(before.mtimeNs);
+  });
+
+  it('keeps a source/fingerprint conflict out of both namespaces and still finds a healthy match', async () => {
+    await fs.mkdir(config.tmuxSessionsDirectory, { recursive: true });
+    const file = path.join(jobsDirectory, TEST_ID_1 + '.json');
+    const raw = JSON.stringify({
+      ...createJob({ requestId: 'scoped', source: 'dispatch' }),
+      requestFingerprint: createHash('sha256').update('{"executionMode":"exec","prompt":"hello"}').digest('hex'),
+    });
+    await fs.writeFile(file, raw);
+    await repository.save(createJob({ id: TEST_ID_2, requestId: 'healthy' }));
+    const files = await fs.readdir(jobsDirectory);
+    const before = await fs.stat(file, { bigint: true });
+    const active = () => new Set([TEST_ID_1]);
+    await expect(repository.lookupRequest('scoped', undefined, active)).resolves.toBe('unknown');
+    await expect(repository.lookupRequest('scoped', 'dispatch', active)).resolves.toBe('unknown');
+    await expect(repository.lookupRequest('healthy', undefined, active)).resolves.toBe('present');
+    expect(await fs.readFile(file, 'utf8')).toBe(raw);
+    expect((await fs.stat(file, { bigint: true })).mtimeNs).toBe(before.mtimeNs);
+    expect(await fs.readdir(jobsDirectory)).toEqual(files);
+  });
+
+  it('returns unknown for malformed, quarantined, symlinked, or active orphan artifacts', async () => {
+    await fs.mkdir(config.tmuxSessionsDirectory, { recursive: true });
+    await repository.save(createJob({ id: TEST_ID_1, requestId: 'request-a', source: 'dispatch' }));
+    const malformed = path.join(jobsDirectory, `${TEST_ID_2}.json`);
+    await fs.writeFile(malformed, '{', 'utf8');
+    await expect(repository.lookupRequest('request-b', 'dispatch', () => new Set())).resolves.toBe('unknown');
+    await expect(repository.lookupRequest('request-a', 'dispatch', () => new Set())).resolves.toBe('present');
+    expect(await fs.readFile(malformed, 'utf8')).toBe('{');
+    await fs.rm(malformed);
+
+    await fs.mkdir(path.join(jobsDirectory, 'invalid'));
+    await expect(repository.lookupRequest('request-b', 'dispatch', () => new Set())).resolves.toBe('absent');
+    await fs.writeFile(path.join(jobsDirectory, 'invalid', `${TEST_ID_2}.malformed.2026-01-01T00-00-00-000Z.json`), '{}');
+    await expect(repository.lookupRequest('request-b', 'dispatch', () => new Set())).resolves.toBe('unknown');
+    await fs.rm(path.join(jobsDirectory, 'invalid'), { recursive: true, force: true });
+
+    if (process.platform !== 'win32') {
+      const target = path.join(jobsDirectory, 'outside.json');
+      await fs.writeFile(target, JSON.stringify(createJob({ id: TEST_ID_2 })), 'utf8');
+      await fs.symlink(target, path.join(jobsDirectory, `${TEST_ID_3}.json`), 'file');
+      await expect(repository.lookupRequest('request-b', 'dispatch', () => new Set())).resolves.toBe('unknown');
+      await fs.rm(path.join(jobsDirectory, `${TEST_ID_3}.json`));
+      await fs.rm(target);
+    }
+
+    await expect(repository.lookupRequest('request-b', 'dispatch', () => new Set([TEST_ID_2]))).resolves.toBe('unknown');
+  });
+
+  it('does not infer absence from a stored fingerprint whose request ID is missing', async () => {
+    await fs.mkdir(config.tmuxSessionsDirectory, { recursive: true });
+    const file = path.join(jobsDirectory, TEST_ID_1 + '.json');
+    await fs.writeFile(file, JSON.stringify({ ...createJob(), requestFingerprint: 'a'.repeat(64) }));
+    await expect(repository.lookupRequest('previous-key', undefined, () => new Set())).resolves.toBe('unknown');
+  });
+
+  it('returns unknown for tmux artifacts without a readable durable job', async () => {
+    await fs.mkdir(path.join(config.tmuxSessionsDirectory, TEST_ID_2), { recursive: true });
+    await expect(repository.lookupRequest('request-b', 'dispatch', () => new Set())).resolves.toBe('unknown');
+  });
+
+  it('allows a tmux artifact only when its durable job is readable', async () => {
+    await repository.save(createJob({ id: TEST_ID_2, requestId: 'tmux-request', source: 'dispatch' }));
+    await fs.mkdir(path.join(config.tmuxSessionsDirectory, TEST_ID_2), { recursive: true });
+    await expect(repository.lookupRequest('request-b', 'dispatch', () => new Set())).resolves.toBe('absent');
+  });
+
   it('cleans up old terminal jobs without deleting active jobs', async () => {
     await repository.save(createJob({
       id: TEST_ID_1,
@@ -683,10 +805,31 @@ describe('JobQueueRepository', () => {
     }
   });
 
+  it('quarantines a protected job if approved input was removed during persistence recovery', async () => {
+    const job = createJob({
+      id: TEST_ID_1,
+      approvedInputDigest: 'a'.repeat(64),
+    });
+    await fs.writeFile(
+      path.join(jobsDirectory, `${TEST_ID_1}.json`),
+      `${JSON.stringify(job)}\n`,
+      'utf8',
+    );
+
+    await expect(repository.getById(TEST_ID_1)).resolves.toBeNull();
+    await expect(fs.stat(path.join(jobsDirectory, `${TEST_ID_1}.json`))).rejects.toMatchObject({ code: 'ENOENT' });
+    const entries = await fs.readdir(path.join(jobsDirectory, 'invalid'));
+    expect(entries).toEqual([expect.stringMatching(new RegExp(`^${TEST_ID_1}\\.invalid\\..+\\.json$`))]);
+  });
+
   it.each([
     ['invalid exitCode', { exitCode: '0' }],
     ['invalid source', { source: 'unknown' }],
     ['invalid metadata', { metadata: ['not', 'a', 'record'] }],
+    ['invalid approved input', {
+      approvedInputDigest: 'a'.repeat(64),
+      approvedInput: { version: 1, checkout: {}, documents: {} },
+    }],
     ['invalid execution errorType', { execution: { errorType: 'unknown_error' } }],
     ['invalid execution durationMs', { execution: { durationMs: '250' } }],
     ['invalid notifyOutcome mode', { notifyOutcome: { mode: 'slack' } }],

@@ -40,6 +40,10 @@ export class JobRunnerService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly instanceLock?: BridgeInstanceLockService,
   ) {}
 
+  activeJobIds(): ReadonlySet<string> {
+    return new Set([...this.inFlight, ...this.pendingTmuxStarts]);
+  }
+
   async onModuleInit(): Promise<void> {
     this.shuttingDown = false;
     await this.instanceLock?.acquire();
@@ -394,9 +398,13 @@ export class JobRunnerService implements OnModuleInit, OnModuleDestroy {
     this.abortControllers.set(job.id, abortController);
 
     try {
-      const result = await this.omxExecService.execute(job.prompt, {
+      const result = await this.omxExecService.execute(currentJob.prompt, {
         signal: abortController.signal,
-        cwd: job.cwd,
+        cwd: currentJob.cwd,
+        ...(currentJob.approvedInput ? {
+          approvedInput: currentJob.approvedInput,
+          metadata: currentJob.metadata,
+        } : {}),
       });
       const transition = await this.repository.transition(job.id, ['running'], (latestJob) => ({
         ...latestJob,

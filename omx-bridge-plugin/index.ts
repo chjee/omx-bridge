@@ -200,6 +200,9 @@ interface BridgeJob {
   queueOrder: string;
   requestId?: string;
   requestFingerprint?: string;
+  // Opaque execution evidence returned by the bridge.
+  approvedInput?: Record<string, unknown>;
+  approvedInputDigest?: string;
   metadata?: Record<string, unknown>;
   status: (typeof JOB_STATUS_VALUES)[number];
   createdAt: string;

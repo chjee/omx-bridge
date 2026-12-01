@@ -1,5 +1,5 @@
 import { Inject, Injectable, Logger, BadRequestException } from '@nestjs/common';
-import { promises as fs } from 'node:fs';
+import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { BRIDGE_CONFIG, type BridgeConfig } from '../config/bridge-config';
@@ -22,8 +22,11 @@ import {
   NOTIFY_TRIGGER_VALUES,
   TMUX_SESSION_STATUSES,
   type BridgeJob,
+  type JobSource,
   type JobStatus,
 } from './job.types';
+import { hasConsistentRequestFingerprint } from './request-fingerprint';
+import { approvedInputDigest, approvedInputDocumentRefsAreBound, isApprovedInputV1 } from './approved-input-contract';
 
 const TERMINAL_STATUSES = new Set<JobStatus>(['succeeded', 'failed', 'cancelled']);
 const INVALID_JOBS_DIRECTORY = 'invalid';
@@ -51,6 +54,8 @@ export interface ConditionalJobTransitionResult {
   transitioned: boolean;
   job: BridgeJob | null;
 }
+
+export type RequestLookupState = 'present' | 'absent' | 'unknown';
 
 @Injectable()
 export class JobQueueRepository {
@@ -168,6 +173,67 @@ export class JobQueueRepository {
       .filter((id) => JOB_ID_PATTERN.test(id));
   }
 
+  /**
+   * Strictly inspect durable state for one idempotency key. Unlike listAll(),
+   * this method never quarantines, repairs, or silently skips unreadable state.
+   * A caller may rely on `absent` only when every related durable artifact was
+   * inspected without ambiguity.
+   */
+  async lookupRequest(
+    requestId: string,
+    source: JobSource | undefined,
+    activeJobIds: () => ReadonlySet<string>,
+  ): Promise<RequestLookupState> {
+    const root = this.config.jobsDirectory;
+    const sessions = path.resolve(this.config.tmuxSessionsDirectory);
+    const knownIds = activeJobIds();
+    const readableIds = new Set<string>();
+    let complete = true;
+    try {
+      const start = await this.strictDirectoryStat(root);
+      for (const entry of await fs.readdir(root, { withFileTypes: true })) {
+        const file = path.join(root, entry.name);
+        if (entry.isFile() && entry.name === '.omx-bridge-instance.lock') continue;
+        if (entry.isDirectory() && path.resolve(file) === sessions) continue;
+        if (entry.isDirectory() && entry.name === INVALID_JOBS_DIRECTORY) {
+          try {
+            if ((await fs.readdir(file)).length > 0) complete = false;
+          } catch {
+            complete = false;
+          }
+          continue;
+        }
+        const id = entry.name.slice(0, -5);
+        if (!entry.isFile() || !entry.name.endsWith('.json') || !JOB_ID_PATTERN.test(id)) {
+          complete = false;
+          continue;
+        }
+        try {
+          const job = await this.readJobForLookup(file, id);
+          if (!job || !hasConsistentRequestFingerprint(job)) {
+            complete = false;
+            continue;
+          }
+          if (job.requestId === requestId && job.source === source) return 'present';
+          readableIds.add(id);
+        } catch {
+          complete = false;
+        }
+      }
+      if (!complete || await this.hasUnresolvedTmuxArtifacts(readableIds)) return 'unknown';
+      for (const id of [...knownIds, ...activeJobIds()]) {
+        if (!readableIds.has(id)) return 'unknown';
+      }
+      // Job persistence uses atomic rename. A concurrent write, quarantine or
+      // directory replacement can invalidate a negative scan, even if all
+      // individual reads succeeded. Positive matches need no negative proof.
+      const end = await this.strictDirectoryStat(root);
+      return start.dev === end.dev && start.ino === end.ino && start.ctimeNs === end.ctimeNs ? 'absent' : 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  }
+
   async cleanupTerminalJobs(
     options: CleanupTerminalJobsOptions,
   ): Promise<CleanupTerminalJobsResult> {
@@ -259,6 +325,33 @@ export class JobQueueRepository {
         ))
       ),
     );
+  }
+
+  private async readJobForLookup(file: string, id: string): Promise<BridgeJob | null> {
+    const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) return null;
+      const job = this.normalizeLegacyJobSource(JSON.parse(await handle.readFile('utf8')));
+      return this.isBridgeJob(job, id) ? job : null;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async hasUnresolvedTmuxArtifacts(readableIds: ReadonlySet<string>): Promise<boolean> {
+    const dir = this.config.tmuxSessionsDirectory;
+    await this.strictDirectoryStat(dir);
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    return entries.some(entry => !entry.isDirectory() || !JOB_ID_PATTERN.test(entry.name) || !readableIds.has(entry.name));
+  }
+
+  private async strictDirectoryStat(directory: string) {
+    const absolute = path.resolve(directory);
+    const stat = await fs.lstat(absolute, { bigint: true });
+    if (!stat.isDirectory() || (process.getuid && stat.uid !== BigInt(process.getuid())) ||
+        await fs.realpath(absolute) !== absolute) throw new Error('Cannot verify job storage');
+    return stat;
   }
 
   private async withJobLock<T>(id: string, operation: () => Promise<T>): Promise<T> {
@@ -374,6 +467,10 @@ export class JobQueueRepository {
       (value.source === undefined || this.isOneOf(value.source, JOB_SOURCE_VALUES)) &&
       (value.sourceName === undefined || typeof value.sourceName === 'string') &&
       (value.metadata === undefined || this.isRecord(value.metadata)) &&
+      ((value.approvedInput === undefined && value.approvedInputDigest === undefined) ||
+        (isApprovedInputV1(value.approvedInput) && value.approvedInputDigest === approvedInputDigest(value.approvedInput) &&
+          typeof value.cwd === 'string' && value.cwd.length > 0 && typeof value.prompt === 'string' &&
+          this.isRecord(value.metadata) && approvedInputDocumentRefsAreBound(value.prompt, value.metadata))) &&
       (value.notifyUrl === undefined || typeof value.notifyUrl === 'string') &&
       typeof value.createdAt === 'string' &&
       (value.startedAt === undefined || typeof value.startedAt === 'string') &&

@@ -85,6 +85,7 @@ const STDOUT_FILE = 'stdout.log';
 const STDERR_FILE = 'stderr.log';
 const EXIT_CODE_FILE = 'exit-code';
 const RUNNER_FILE = 'run.sh';
+const APPROVED_INPUT_FILE = 'approved-input.json';
 const SESSION_FILE = 'session.json';
 const CLEANUP_PENDING_FILE = 'cleanup-pending.json';
 const CLEANUP_PENDING_TEMP_FILE_PATTERN = /^cleanup-pending\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i;
@@ -97,6 +98,7 @@ const SESSION_FILES = new Set([
   STDERR_FILE,
   EXIT_CODE_FILE,
   RUNNER_FILE,
+  APPROVED_INPUT_FILE,
   SESSION_FILE,
   CLEANUP_PENDING_FILE,
   TMUX_CAPTURE_WRAPPER_FILE,
@@ -149,7 +151,16 @@ export class TmuxSessionRunnerService {
       encoding: 'utf8',
       mode: PRIVATE_FILE_MODE,
     });
-    await fs.writeFile(this.runnerFile(job.id), this.buildRunnerScript(job.id), {
+    if (job.approvedInput) {
+      await fs.writeFile(this.approvedInputFile(job.id), `${JSON.stringify({
+        prompt: job.prompt,
+        metadata: job.metadata,
+        approvedInput: job.approvedInput,
+        envNames: this.config.omxEnvAllowlist ?? DEFAULT_OMX_ENV_ALLOWLIST,
+        allowedCwdPrefixes: this.config.allowedCwdPrefixes,
+      })}\n`, { encoding: 'utf8', mode: PRIVATE_FILE_MODE });
+    }
+    await fs.writeFile(this.runnerFile(job.id), this.buildRunnerScript(job.id, Boolean(job.approvedInput)), {
       encoding: 'utf8',
       mode: 0o700,
     });
@@ -506,11 +517,14 @@ export class TmuxSessionRunnerService {
     return results;
   }
 
-  private buildRunnerScript(jobId: string): string {
-    const omxCommand = [
-      this.shellQuote(this.config.omxCommand),
-      ...buildOmxExecArgs(this.config).map((arg) => this.shellQuote(arg)),
-    ].join(' ');
+  private buildRunnerScript(jobId: string, approvedInput = false): string {
+    // In a protected pane the keeper is inside the captured process group, so
+    // tmux can outlive the bridge without invalidating the runner's open inputs.
+    const paneEntrypoint = path.join(__dirname, 'approved-pane-entrypoint.js');
+    const command = [
+      ...(approvedInput ? [process.execPath, paneEntrypoint, this.approvedInputFile(jobId)] : []),
+      this.config.omxCommand, ...buildOmxExecArgs(this.config),
+    ].map(arg => this.shellQuote(arg)).join(' ');
 
     const captureCommand = [
       this.shellQuote(process.execPath),
@@ -532,7 +546,7 @@ export class TmuxSessionRunnerService {
       '--exit-code',
       this.shellQuote(this.exitCodeFile(jobId)),
       '--',
-      omxCommand,
+      command,
     ].join(' ');
 
     return [
@@ -937,6 +951,10 @@ export class TmuxSessionRunnerService {
 
   private runnerFile(jobId: string): string {
     return path.join(this.sessionDirectory(jobId), RUNNER_FILE);
+  }
+
+  private approvedInputFile(jobId: string): string {
+    return path.join(this.sessionDirectory(jobId), APPROVED_INPUT_FILE);
   }
 
   private sessionFile(jobId: string): string {

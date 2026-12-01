@@ -95,6 +95,8 @@ export function normalizeWebhookJob(payload: unknown): BridgeJob | null {
     ...(getStringField(payload, "requestFingerprint")
       ? { requestFingerprint: getStringField(payload, "requestFingerprint") }
       : {}),
+    ...(isRecord(payload["approvedInput"]) ? { approvedInput: payload["approvedInput"] } : {}),
+    ...(typeof payload["approvedInputDigest"] === "string" ? { approvedInputDigest: payload["approvedInputDigest"] } : {}),
     originRoutingKey: getStringField(payload, "originRoutingKey"),
     source: isJobSource(rawSource) ? rawSource : undefined,
     sourceName: getStringField(payload, "sourceName"),

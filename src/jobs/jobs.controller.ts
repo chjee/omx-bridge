@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -7,12 +8,15 @@ import {
   Param,
   Post,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
+import type { Request } from 'express';
+import { JOB_SOURCE_VALUES, type BridgeJob } from './job.types';
 import { CreateJobDto } from './dto/create-job.dto';
 import { JobCallbackDto } from './dto/job-callback.dto';
 import { ListJobsDto } from './dto/list-jobs.dto';
-import { JobsService } from './jobs.service';
+import { JobsService, type RequestLookup } from './jobs.service';
 import { ApiTokenGuard } from './api-token.guard';
 import { CallbackAuthGuard } from './callback-auth.guard';
 import { JsonContentTypeGuard } from './json-content-type.guard';
@@ -32,10 +36,21 @@ export class JobsController {
     };
   }
 
+  listJobs(query: ListJobsDto): Promise<BridgeJob[]>;
+  listJobs(query: ListJobsDto, request: Request): Promise<BridgeJob[] | RequestLookup>;
   @Get()
   @UseGuards(ApiTokenGuard)
-  async listJobs(@Query() query: ListJobsDto) {
-    return this.jobsService.listJobs(query.status);
+  async listJobs(@Query() query: ListJobsDto, @Req() request?: Request) {
+    const ids = request?.headersDistinct['x-omx-reconcile-request-id'];
+    const sources = request?.headersDistinct['x-omx-reconcile-source'];
+    if (!ids && !sources) return this.jobsService.listJobs(query.status);
+    if (query.status !== undefined || ids?.length !== 1 || !ids[0] || ids[0].length > 200) {
+      throw new BadRequestException('Reconciliation requires one request ID of up to 200 characters and no status filter');
+    }
+    const rawSource = sources?.[0];
+    const source = rawSource === 'synapse' ? 'channel' : JOB_SOURCE_VALUES.find(value => value === rawSource);
+    if (sources && (sources.length !== 1 || !source)) throw new BadRequestException('Invalid reconciliation source');
+    return this.jobsService.lookupRequest(ids[0], source);
   }
 
   @Get('stats')

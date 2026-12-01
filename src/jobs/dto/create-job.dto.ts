@@ -6,11 +6,13 @@ import {
   IsString,
   IsUrl,
   MaxLength,
+  ValidateIf,
   ValidateBy,
   type ValidationOptions,
 } from 'class-validator';
 import { Expose, Transform } from 'class-transformer';
 import { Buffer } from 'node:buffer';
+import { isApprovedInputV1, type ApprovedInputV1 } from '../approved-input-contract';
 
 export const MAX_PROMPT_LENGTH = 4000;
 export const MAX_METADATA_BYTES = 8192;
@@ -115,6 +117,22 @@ export class CreateJobDto {
   @IsObject()
   @MaxJsonByteLength(MAX_METADATA_BYTES)
   metadata?: Record<string, unknown>;
+
+  @ValidateIf((_object, value) => value !== undefined)
+  @ValidateBy(
+    {
+      name: 'isApprovedInputV1',
+      validator: {
+        validate(value: unknown): boolean {
+          return value === undefined || isApprovedInputV1(value);
+        },
+        defaultMessage(): string {
+          return 'approvedInput must be version 1 with checkout identities and SHA-256 document digests';
+        },
+      },
+    },
+  )
+  approvedInput?: ApprovedInputV1;
 
   @IsOptional()
   @IsString()
